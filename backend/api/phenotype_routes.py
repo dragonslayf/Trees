@@ -3,11 +3,74 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException
 
 from storage.workspace_files import segmentation_result_dir
+
+
+def _as_float(v: Any) -> float | None:
+    if v is None:
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x):
+        return None
+    return x
+
+
+def _build_phenotype_row(
+    c: dict,
+    i: int,
+    *,
+    height_m: float | None,
+    dbh_alpha: float,
+    dbh_beta: float,
+) -> dict:
+    crown_major_m = _as_float(c.get("crown_major_m"))
+    crown_minor_m = _as_float(c.get("crown_minor_m"))
+    canopy_area_m2 = _as_float(c.get("mask_area_m2"))
+
+    # 树高优先 CSV 实测
+    csv_h = _as_float(c.get("csv_height_m"))
+    if csv_h is not None:
+        height_m = csv_h
+
+    volume_m3 = (
+        float(canopy_area_m2) * float(height_m) * 0.6
+        if canopy_area_m2 is not None and height_m is not None
+        else None
+    )
+    dbh_cm = (
+        dbh_alpha * (max(crown_major_m, 1e-6) ** dbh_beta)
+        if crown_major_m is not None
+        else None
+    )
+    lon = c.get("lon")
+    lat = c.get("lat")
+    if isinstance(lon, (int, float)) and isinstance(lat, (int, float)):
+        tid = f"T_{lat:.7f}_{lon:.7f}"
+    else:
+        tid = f"T_{i+1:05d}"
+
+    return {
+        "tree_id": tid,
+        "height_m": height_m,
+        "crown_major_m": crown_major_m,
+        "crown_minor_m": crown_minor_m,
+        "canopy_area_m2": canopy_area_m2,
+        "volume_m3": volume_m3,
+        "dbh_cm": dbh_cm,
+        "lon": lon,
+        "lat": lat,
+        "index": c.get("index", i),
+        "Clone": c.get("Clone"),
+        "Numb": c.get("Numb"),
+        "matched_csv": bool(c.get("matched_csv")),
+    }
 
 
 def create_phenotype_router(*, resolve_data_dir: Callable[[str | None], Path]) -> APIRouter:
@@ -23,9 +86,10 @@ def create_phenotype_router(*, resolve_data_dir: Callable[[str | None], Path]) -
         读取 ``segmentation_result/{dom_stem}_whole_centers.json``，提取表型：
         - 冠幅：PCA 主/次轴（已在 whole json）
         - 树冠面积：mask_area_m2
-        - 树高：按中心点经纬度在 CHM 栅格采样（可选）
+        - 树高：优先 CSV 实测，否则 CHM 采样
         - 体积：树冠面积 × 树高 × 0.6
         - DBH：由冠幅异速生长方程估算（默认使用主轴冠幅）
+        - Clone/Numb：经纬度 CSV 点落框合并结果（attri → Clone）
         """
         use_data_dir = resolve_data_dir(data_dir)
         use_dom = (dom_filename or "").strip()
@@ -51,7 +115,6 @@ def create_phenotype_router(*, resolve_data_dir: Callable[[str | None], Path]) -
         if not isinstance(centers, list):
             raise HTTPException(status_code=500, detail="整图 JSON 缺少 centers 列表")
 
-        # 自动 CHM：优先参数，其次 users/<id>/ 下文件名含 chm 的 tif/tiff（排除 DOM）
         use_chm: Path | None = None
         if chm_filename and chm_filename.strip():
             cand = use_data_dir / chm_filename.strip()
@@ -67,13 +130,27 @@ def create_phenotype_router(*, resolve_data_dir: Callable[[str | None], Path]) -
                     use_chm = p
                     break
 
-        # 异速生长方程（可按树种区域调整）
-        # DBH(cm) = alpha * crown_major_m ** beta
         dbh_alpha = 8.0
         dbh_beta = 0.85
 
         rows: list[dict] = []
-        chm_missing = 0
+        height_missing = 0
+        clone_matched = 0
+
+        def emit_rows(sample_height) -> None:
+            nonlocal height_missing, clone_matched
+            for i, c in enumerate(centers):
+                if not isinstance(c, dict):
+                    continue
+                height_m = sample_height(c) if sample_height is not None else None
+                row = _build_phenotype_row(
+                    c, i, height_m=height_m, dbh_alpha=dbh_alpha, dbh_beta=dbh_beta
+                )
+                if row["height_m"] is None:
+                    height_missing += 1
+                if row.get("matched_csv"):
+                    clone_matched += 1
+                rows.append(row)
 
         if use_chm is not None:
             try:
@@ -113,91 +190,9 @@ def create_phenotype_router(*, resolve_data_dir: Callable[[str | None], Path]) -
                     except Exception:
                         return None
 
-                for i, c in enumerate(centers):
-                    if not isinstance(c, dict):
-                        continue
-                    crown_major_m = c.get("crown_major_m")
-                    crown_minor_m = c.get("crown_minor_m")
-                    canopy_area_m2 = c.get("mask_area_m2")
-                    try:
-                        crown_major_m = float(crown_major_m) if crown_major_m is not None else None
-                        crown_minor_m = float(crown_minor_m) if crown_minor_m is not None else None
-                        canopy_area_m2 = float(canopy_area_m2) if canopy_area_m2 is not None else None
-                    except (TypeError, ValueError):
-                        crown_major_m = crown_minor_m = canopy_area_m2 = None
-
-                    height_m = sample_height(c)
-                    if height_m is None:
-                        chm_missing += 1
-                    volume_m3 = (
-                        float(canopy_area_m2) * float(height_m) * 0.6
-                        if canopy_area_m2 is not None and height_m is not None
-                        else None
-                    )
-                    dbh_cm = (
-                        dbh_alpha * (max(crown_major_m, 1e-6) ** dbh_beta)
-                        if crown_major_m is not None
-                        else None
-                    )
-                    lon = c.get("lon")
-                    lat = c.get("lat")
-                    if isinstance(lon, (int, float)) and isinstance(lat, (int, float)):
-                        tid = f"T_{lat:.7f}_{lon:.7f}"
-                    else:
-                        tid = f"T_{i+1:05d}"
-
-                    rows.append(
-                        {
-                            "tree_id": tid,
-                            "height_m": height_m,
-                            "crown_major_m": crown_major_m,
-                            "crown_minor_m": crown_minor_m,
-                            "canopy_area_m2": canopy_area_m2,
-                            "volume_m3": volume_m3,
-                            "dbh_cm": dbh_cm,
-                            "lon": lon,
-                            "lat": lat,
-                            "index": c.get("index", i),
-                        }
-                    )
+                emit_rows(sample_height)
         else:
-            for i, c in enumerate(centers):
-                if not isinstance(c, dict):
-                    continue
-                crown_major_m = c.get("crown_major_m")
-                crown_minor_m = c.get("crown_minor_m")
-                canopy_area_m2 = c.get("mask_area_m2")
-                try:
-                    crown_major_m = float(crown_major_m) if crown_major_m is not None else None
-                    crown_minor_m = float(crown_minor_m) if crown_minor_m is not None else None
-                    canopy_area_m2 = float(canopy_area_m2) if canopy_area_m2 is not None else None
-                except (TypeError, ValueError):
-                    crown_major_m = crown_minor_m = canopy_area_m2 = None
-                dbh_cm = (
-                    dbh_alpha * (max(crown_major_m, 1e-6) ** dbh_beta)
-                    if crown_major_m is not None
-                    else None
-                )
-                lon = c.get("lon")
-                lat = c.get("lat")
-                if isinstance(lon, (int, float)) and isinstance(lat, (int, float)):
-                    tid = f"T_{lat:.7f}_{lon:.7f}"
-                else:
-                    tid = f"T_{i+1:05d}"
-                rows.append(
-                    {
-                        "tree_id": tid,
-                        "height_m": None,
-                        "crown_major_m": crown_major_m,
-                        "crown_minor_m": crown_minor_m,
-                        "canopy_area_m2": canopy_area_m2,
-                        "volume_m3": None,
-                        "dbh_cm": dbh_cm,
-                        "lon": lon,
-                        "lat": lat,
-                        "index": c.get("index", i),
-                    }
-                )
+            emit_rows(None)
 
         return {
             "ok": True,
@@ -208,7 +203,9 @@ def create_phenotype_router(*, resolve_data_dir: Callable[[str | None], Path]) -
             "dbh_model": {"alpha": dbh_alpha, "beta": dbh_beta, "formula": "DBH(cm)=alpha*crown_major_m^beta"},
             "rows": rows,
             "count": len(rows),
-            "height_missing_count": chm_missing if use_chm else len(rows),
+            "height_missing_count": height_missing,
+            "clone_matched_count": clone_matched,
+            "clone_join": payload.get("clone_join") if isinstance(payload, dict) else None,
         }
 
     @router.get("/api/data/list")

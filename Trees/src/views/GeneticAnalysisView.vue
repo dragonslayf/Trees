@@ -1,16 +1,37 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { computed, onActivated, onMounted, ref } from 'vue'
+import { useApiBase } from '@/composables/useApiBase'
+import { fetchSessionInit } from '@/composables/sessionInit'
+import { pickDomFromFiles, type UploadManifest } from '@/lib/userWorkspace'
+
+defineOptions({ name: 'GeneticAnalysisView' })
+
+type BlupRow = {
+  rank: number
+  clone: string
+  n_obs: number
+  blup: number
+  value: string
+}
+
+const { api, apiRootHint } = useApiBase()
 
 const currentStep = ref(0)
 const trait = ref('树高')
 const modelType = ref('线性混合模型')
-const fixedEffect = ref('区块')
+const fixedEffect = ref('重复')
 const selectionIntensity = ref(10)
 const analysisLog = ref<string[]>([])
 const progress = ref(0)
 const topN = ref(20)
+const running = ref(false)
+const errorMsg = ref('')
+const apiStatus = ref<'unknown' | 'ok' | 'error'>('unknown')
+const userDataDir = ref<string | null>(null)
+const currentDom = ref('')
+const datasetHint = ref('')
 
-const heritability = ref('0.000 ± 0.000')
+const heritability = ref('0.000')
 const heritabilityDesc = ref('遗传控制程度: 未分析')
 const geneticGain = ref('0.00%')
 const geneticGainDesc = ref('选择效果: 未分析')
@@ -26,62 +47,247 @@ const stdBV = ref('0.000')
 const maxBV = ref('0.000')
 const minBV = ref('0.000')
 
-const breedingTable = ref<Array<{ rank: number; id: string; family: string; value: string }>>([])
+const breedingTable = ref<BlupRow[]>([])
+const blupHistogram = ref<Array<{ left: number; right: number; n: number }>>([])
+const histYMax = ref(1)
 
-const traits = ['树高', '冠幅', '树冠面积', '体积', '通直度']
-const modelTypes = ['线性混合模型', '动物模型', '多性状模型']
-const fixedEffects = ['区块', '年份', '区块+年份']
+const traits = ['树高', '冠幅', '树冠面积', '体积']
+const modelTypes = ['线性混合模型']
+const fixedEffects = ['重复']
 
-function runAnalysis() {
-  analysisLog.value = []
-  progress.value = 0
-  const steps = [
-    '正在加载表型数据...',
-    '正在构建混合线性模型...',
-    '正在估计方差组分...',
-    '正在计算遗传力...',
-    '正在估计个体育种值...',
-    '分析完成！',
-  ]
-  let i = 0
-  const t = setInterval(() => {
-    if (i < steps.length) {
-      analysisLog.value.push(steps[i]!)
-      progress.value = Math.round(((i + 1) / steps.length) * 100)
-      i++
-    } else {
-      clearInterval(t)
-      heritability.value = '0.598 ± 0.015'
-      heritabilityDesc.value = '该性状受中等强度遗传控制'
-      geneticGain.value = '5.98%'
-      geneticGainDesc.value = '选择效果: 中等遗传增益'
-      response.value = '0.234 m'
-      responseDesc.value = '育种进展: 每代提升 0.234m'
-      geneticVar.value = '59.8%'
-      envVar.value = '24.1%'
-      residualVar.value = '16.1%'
-      meanBV.value = '0.012'
-      stdBV.value = '0.385'
-      maxBV.value = '1.245'
-      minBV.value = '-0.987'
-      breedingTable.value = Array.from({ length: Math.min(topN.value, 20) }, (_, j) => ({
-        rank: j + 1,
-        id: `IND_${1000 + j}`,
-        family: `FAM_${(j % 5) + 1}`,
-        value: (0.5 + j * 0.03).toFixed(3),
-      }))
-    }
-  }, 400)
+function fmt(v: number | null | undefined, digits = 3): string {
+  if (v == null || Number.isNaN(v)) return '—'
+  return Number(v).toFixed(digits)
 }
 
-const displayBreeding = computed(() =>
-  breedingTable.value.length ? breedingTable.value : []
-)
+function buildHistogram(values: number[], bins = 12) {
+  if (!values.length) return []
+  const min = Math.min(...values)
+  const max = Math.max(...values)
+  if (Math.abs(max - min) < 1e-12) return [{ left: min, right: max, n: values.length }]
+  const step = (max - min) / bins
+  const arr = Array.from({ length: bins }, (_, i) => ({
+    left: min + i * step,
+    right: i === bins - 1 ? max : min + (i + 1) * step,
+    n: 0,
+  }))
+  for (const v of values) {
+    let idx = Math.floor((v - min) / step)
+    if (idx < 0) idx = 0
+    if (idx >= bins) idx = bins - 1
+    arr[idx]!.n += 1
+  }
+  return arr
+}
+
+async function checkHealth() {
+  try {
+    const r = await fetch(api('/health'), { credentials: 'include' })
+    apiStatus.value = r.ok ? 'ok' : 'error'
+    return r.ok
+  } catch {
+    apiStatus.value = 'error'
+    return false
+  }
+}
+
+async function hydrateSession() {
+  const out = await fetchSessionInit(api)
+  if (!out.ok) throw new Error(out.detail)
+  const dd = out.data.data_dir
+  userDataDir.value = typeof dd === 'string' ? dd : null
+
+  const fr = await fetch(api('/api/user/files'), { credentials: 'include' })
+  if (!fr.ok) throw new Error('读取用户文件列表失败')
+  const fj = (await fr.json().catch(() => ({}))) as {
+    files?: string[]
+    upload_manifest?: UploadManifest
+  }
+  const files = Array.isArray(fj.files) ? fj.files : []
+  currentDom.value = pickDomFromFiles(files, fj.upload_manifest) ?? ''
+
+  if (!currentDom.value || !userDataDir.value) {
+    datasetHint.value = '请先在数据管理页上传 DOM 与经纬度 CSV，并完成树木分割'
+    return
+  }
+
+  const p = new URLSearchParams()
+  p.set('dom_filename', currentDom.value)
+  p.set('data_dir', userDataDir.value)
+  const dr = await fetch(api(`/api/genetic/dataset?${p.toString()}`), { credentials: 'include' })
+  const dj = (await dr.json().catch(() => ({}))) as {
+    detail?: string
+    matched?: number
+    clone_count?: number
+    ready?: boolean
+    trait_counts?: Record<string, number>
+  }
+  if (!dr.ok) {
+    datasetHint.value = typeof dj.detail === 'string' ? dj.detail : '无法读取遗传分析数据集'
+    return
+  }
+  const tc = dj.trait_counts || {}
+  datasetHint.value = `DOM: ${currentDom.value}；已匹配无性系单木 ${dj.matched ?? 0} 株 / ${dj.clone_count ?? 0} 个无性系；树高可用 ${tc['树高'] ?? 0}`
+}
+
+async function runAnalysis() {
+  errorMsg.value = ''
+  analysisLog.value = []
+  progress.value = 0
+  if (!currentDom.value.trim()) {
+    errorMsg.value = '未找到 DOM，请先上传并完成分割'
+    return
+  }
+  if (!userDataDir.value) {
+    errorMsg.value = '会话无效，请回到数据管理页建立会话'
+    return
+  }
+
+  running.value = true
+  analysisLog.value = ['正在请求遗传分析…']
+  progress.value = 15
+  try {
+    const r = await fetch(api('/api/genetic/run'), {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dom_filename: currentDom.value.trim(),
+        data_dir: userDataDir.value,
+        trait: trait.value,
+        selection_intensity: selectionIntensity.value,
+      }),
+    })
+    const data = (await r.json().catch(() => ({}))) as {
+      detail?: string | { msg?: string }
+      log?: string[]
+      heritability_display?: string
+      heritability?: number
+      heritability_desc?: string
+      genetic_gain_display?: string
+      genetic_gain_desc?: string
+      response_display?: string
+      response_desc?: string
+      genetic_var_pct?: number
+      env_var_pct?: number
+      residual_var_pct?: number
+      bv_stats?: { mean?: number; std?: number; max?: number; min?: number }
+      blup_table?: Array<{ rank: number; clone: string; n_obs: number; blup: number }>
+    }
+    if (!r.ok) {
+      const detail =
+        typeof data.detail === 'string'
+          ? data.detail
+          : data.detail && typeof data.detail === 'object'
+            ? JSON.stringify(data.detail)
+            : r.statusText
+      throw new Error(detail)
+    }
+
+    const logs = Array.isArray(data.log) ? data.log : []
+    analysisLog.value = logs.length ? logs : ['分析完成']
+    progress.value = 100
+
+    heritability.value = data.heritability_display ?? fmt(data.heritability, 3)
+    heritabilityDesc.value = data.heritability_desc ?? ''
+    geneticGain.value = data.genetic_gain_display ?? '0.00%'
+    geneticGainDesc.value = data.genetic_gain_desc ?? ''
+    response.value = data.response_display ?? '0.000'
+    responseDesc.value = data.response_desc ?? ''
+
+    geneticVar.value = `${fmt(data.genetic_var_pct, 1)}%`
+    envVar.value = `${fmt(data.env_var_pct, 1)}%`
+    residualVar.value = `${fmt(data.residual_var_pct, 1)}%`
+
+    const bv = data.bv_stats || {}
+    meanBV.value = fmt(bv.mean)
+    stdBV.value = fmt(bv.std)
+    maxBV.value = fmt(bv.max)
+    minBV.value = fmt(bv.min)
+
+    const table = Array.isArray(data.blup_table) ? data.blup_table : []
+    breedingTable.value = table.map((row) => ({
+      rank: row.rank,
+      clone: String(row.clone),
+      n_obs: row.n_obs,
+      blup: row.blup,
+      value: fmt(row.blup, 4),
+    }))
+
+    const vals = breedingTable.value.map((r) => r.blup)
+    const bins = buildHistogram(vals, 12)
+    blupHistogram.value = bins
+    histYMax.value = bins.length ? Math.max(...bins.map((b) => b.n), 1) : 1
+
+    currentStep.value = 2
+  } catch (e) {
+    errorMsg.value = e instanceof Error ? e.message : String(e)
+    analysisLog.value.push(`错误: ${errorMsg.value}`)
+    progress.value = 0
+  } finally {
+    running.value = false
+  }
+}
+
+function exportBlupCsv() {
+  const rows = displayBreeding.value
+  if (!rows.length) return
+  const lines = ['rank,clone,n_obs,blup']
+  for (const r of breedingTable.value) {
+    lines.push(`${r.rank},${r.clone},${r.n_obs},${r.blup}`)
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `blup_${trait.value}.csv`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+const displayBreeding = computed(() => {
+  const n = Math.max(1, Math.min(100, topN.value || 20))
+  return breedingTable.value.slice(0, n)
+})
+
+const varianceBarStyle = computed(() => {
+  const g = Math.max(0, parseFloat(geneticVar.value) || 0)
+  const e = Math.max(0, parseFloat(envVar.value) || 0)
+  const r = Math.max(0, parseFloat(residualVar.value) || 0)
+  const sum = g + e + r || 1
+  return {
+    genetic: `${(g / sum) * 100}%`,
+    env: `${(e / sum) * 100}%`,
+    residual: `${(r / sum) * 100}%`,
+  }
+})
+
+async function initPage() {
+  errorMsg.value = ''
+  await checkHealth()
+  if (apiStatus.value !== 'ok') return
+  try {
+    await hydrateSession()
+  } catch (e) {
+    errorMsg.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+onMounted(() => {
+  void initPage()
+})
+onActivated(() => {
+  void initPage()
+})
 </script>
 
 <template>
   <div class="page">
     <h1 class="page-title">🧬 遗传分析</h1>
+    <p class="hint">模型固定为线性混合模型：y ~ (1|Clone) + Numb（重复为固定效应）</p>
+    <p class="hint" v-if="apiStatus !== 'ok'">API 未就绪（{{ apiRootHint }}）</p>
+    <p class="hint" v-else>{{ datasetHint }}</p>
+    <p v-if="errorMsg" class="error">{{ errorMsg }}</p>
 
     <div class="tabs-header">
       <button
@@ -114,11 +320,11 @@ const displayBreeding = computed(() =>
           <option v-for="t in traits" :key="t" :value="t">{{ t }}</option>
         </select>
         <label>遗传模型:</label>
-        <select v-model="modelType" class="input">
+        <select v-model="modelType" class="input" disabled>
           <option v-for="m in modelTypes" :key="m" :value="m">{{ m }}</option>
         </select>
         <label>固定效应:</label>
-        <select v-model="fixedEffect" class="input">
+        <select v-model="fixedEffect" class="input" disabled>
           <option v-for="f in fixedEffects" :key="f" :value="f">{{ f }}</option>
         </select>
         <label>选择强度(%):</label>
@@ -129,7 +335,9 @@ const displayBreeding = computed(() =>
 
     <div v-show="currentStep === 1" class="tab-panel">
       <p class="mb">点击开始按钮运行遗传分析:</p>
-      <button type="button" class="btn" @click="runAnalysis">开始分析</button>
+      <button type="button" class="btn" :disabled="running || apiStatus !== 'ok'" @click="runAnalysis">
+        {{ running ? '分析中…' : '开始分析' }}
+      </button>
       <div class="progress-wrap">
         <progress :value="progress" max="100" class="progress-bar" />
       </div>
@@ -165,7 +373,11 @@ const displayBreeding = computed(() =>
             <p class="color-orange">环境方差: {{ envVar }}</p>
             <p class="color-blue">残差方差: {{ residualVar }}</p>
           </div>
-          <div class="variance-placeholder">(方差组分饼图将显示在这里)</div>
+          <div class="var-bar" title="方差组分">
+            <div class="var-seg genetic" :style="{ width: varianceBarStyle.genetic }" />
+            <div class="var-seg env" :style="{ width: varianceBarStyle.env }" />
+            <div class="var-seg residual" :style="{ width: varianceBarStyle.residual }" />
+          </div>
         </div>
       </section>
 
@@ -181,7 +393,17 @@ const displayBreeding = computed(() =>
         </section>
         <section class="group half">
           <h2>育种值分布</h2>
-          <div class="placeholder">(育种值分布直方图将显示在这里)</div>
+          <div v-if="blupHistogram.length" class="hist-bars">
+            <div
+              v-for="(b, idx) in blupHistogram"
+              :key="idx"
+              class="hist-col"
+              :title="`${b.left.toFixed(3)} ~ ${b.right.toFixed(3)}: ${b.n}`"
+            >
+              <div class="hist-bar" :style="{ height: `${(b.n / histYMax) * 100}px` }" />
+            </div>
+          </div>
+          <div v-else class="placeholder">运行分析后显示 BLUP 直方图</div>
         </section>
       </div>
 
@@ -189,23 +411,25 @@ const displayBreeding = computed(() =>
         <div class="table-control">
           <span>显示前</span>
           <input v-model.number="topN" type="number" min="10" max="100" class="input narrow" />
-          <span>个个体</span>
-          <button type="button" class="btn small">导出育种值</button>
+          <span>个无性系</span>
+          <button type="button" class="btn small" :disabled="!breedingTable.length" @click="exportBlupCsv">
+            导出育种值
+          </button>
         </div>
         <table class="data-table">
           <thead>
             <tr>
               <th>排名</th>
-              <th>个体ID</th>
-              <th>家系</th>
-              <th>育种值</th>
+              <th>无性系</th>
+              <th>观测数</th>
+              <th>育种值(BLUP)</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in displayBreeding" :key="row.id">
+            <tr v-for="row in displayBreeding" :key="row.clone">
               <td>{{ row.rank }}</td>
-              <td>{{ row.id }}</td>
-              <td>{{ row.family }}</td>
+              <td>{{ row.clone }}</td>
+              <td>{{ row.n_obs }}</td>
               <td>{{ row.value }}</td>
             </tr>
           </tbody>
@@ -219,7 +443,19 @@ const displayBreeding = computed(() =>
 .page-title {
   font-size: 1.25rem;
   font-weight: bold;
-  margin-bottom: 1rem;
+  margin-bottom: 0.5rem;
+}
+
+.hint {
+  color: #aaa;
+  font-size: 0.85rem;
+  margin: 0.25rem 0 0.5rem;
+}
+
+.error {
+  color: #f44336;
+  font-size: 0.9rem;
+  margin-bottom: 0.5rem;
 }
 
 .tabs-header {
@@ -259,16 +495,17 @@ const displayBreeding = computed(() =>
   grid-template-columns: 1fr auto;
 }
 
-.form-grid label {
-  grid-column: 1;
-}
-
 .input {
   padding: 6px 10px;
   background: #2b2b2b;
   border: 1px solid #555;
   border-radius: 4px;
   color: #fff;
+}
+
+.input:disabled {
+  opacity: 0.85;
+  cursor: not-allowed;
 }
 
 .input.narrow {
@@ -298,13 +535,19 @@ const displayBreeding = computed(() =>
   margin-bottom: 0.5rem;
 }
 
-.btn:hover {
+.btn:hover:not(:disabled) {
   background: #5a6b8c;
+}
+
+.btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .btn.small {
   padding: 4px 10px;
   font-size: 0.9rem;
+  margin-bottom: 0;
 }
 
 .progress-wrap {
@@ -388,6 +631,7 @@ const displayBreeding = computed(() =>
   display: flex;
   gap: 1rem;
   align-items: flex-start;
+  flex-wrap: wrap;
 }
 
 .variance-labels p {
@@ -406,7 +650,29 @@ const displayBreeding = computed(() =>
   color: #2196f3;
 }
 
-.variance-placeholder,
+.var-bar {
+  flex: 1;
+  min-width: 180px;
+  height: 28px;
+  display: flex;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #2b2b2b;
+  border: 1px solid #555;
+}
+
+.var-seg.genetic {
+  background: #4caf50;
+}
+
+.var-seg.env {
+  background: #ff9800;
+}
+
+.var-seg.residual {
+  background: #2196f3;
+}
+
 .placeholder {
   flex: 1;
   min-height: 120px;
@@ -419,14 +685,41 @@ const displayBreeding = computed(() =>
   color: #888;
 }
 
+.hist-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  min-height: 120px;
+  padding: 0.5rem;
+  background: #2b2b2b;
+  border-radius: 8px;
+  border: 1px solid #555;
+}
+
+.hist-col {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.hist-bar {
+  width: 100%;
+  background: linear-gradient(180deg, #6f8fc8 0%, #5577b2 100%);
+  border-radius: 2px 2px 0 0;
+  min-height: 2px;
+}
+
 .breeding-row {
   display: flex;
   gap: 1rem;
   margin-bottom: 1rem;
+  flex-wrap: wrap;
 }
 
 .group.half {
   flex: 1;
+  min-width: 240px;
 }
 
 .table-control {
@@ -434,6 +727,7 @@ const displayBreeding = computed(() =>
   align-items: center;
   gap: 0.5rem;
   margin-bottom: 0.75rem;
+  flex-wrap: wrap;
 }
 
 .data-table {

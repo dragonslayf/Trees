@@ -1,0 +1,7 @@
+# FastAPI 后端依赖（遗传分析等）
+fastapi>=0.100.0
+uvicorn>=0.22.0
+python-multipart>=0.0.6
+pandas>=1.5.0
+statsmodels>=0.14.0
+numpy>=1.19.0

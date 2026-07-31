@@ -17,10 +17,15 @@ type PhenotypeRow = {
   lon: number | null
   lat: number | null
   index: number
+  Clone?: number | string | null
+  Numb?: number | null
+  matched_csv?: boolean
 }
 type SortableKey = keyof Pick<
   PhenotypeRow,
   | 'tree_id'
+  | 'Clone'
+  | 'Numb'
   | 'height_m'
   | 'crown_major_m'
   | 'crown_minor_m'
@@ -41,6 +46,7 @@ const availableFiles = ref<string[]>([])
 const rows = ref<PhenotypeRow[]>([])
 const count = ref(0)
 const heightMissingCount = ref(0)
+const cloneMatchedCount = ref(0)
 const currentDom = ref<string>('')
 const currentChm = ref<string | null>(null)
 const PHENOTYPE_REFRESH_KEY = 'trees_phenotype_refresh_pending'
@@ -119,12 +125,15 @@ async function extractPhenotypes() {
       rows?: PhenotypeRow[]
       count?: number
       height_missing_count?: number
+      clone_matched_count?: number
     }
     if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : r.statusText)
     rows.value = Array.isArray(data.rows) ? data.rows : []
     count.value = typeof data.count === 'number' ? data.count : rows.value.length
     heightMissingCount.value =
       typeof data.height_missing_count === 'number' ? data.height_missing_count : 0
+    cloneMatchedCount.value =
+      typeof data.clone_matched_count === 'number' ? data.clone_matched_count : 0
   } catch (e) {
     errorMsg.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -234,6 +243,7 @@ async function initPage() {
     rows.value = []
     count.value = 0
     heightMissingCount.value = 0
+    cloneMatchedCount.value = 0
     return
   }
   const force = sessionStorage.getItem(PHENOTYPE_REFRESH_KEY) === '1'
@@ -301,12 +311,17 @@ onActivated(() => {
 
     <section class="group">
       <h2>表型结果表</h2>
-      <p class="hint">总树木数：{{ count }}；树高缺失：{{ heightMissingCount }}（未提供 CHM 或 CHM 无值）</p>
+      <p class="hint">
+        总树木数：{{ count }}；无性系匹配：{{ cloneMatchedCount }}；树高缺失：{{ heightMissingCount }}（无 CSV
+        树高且未提供 CHM）
+      </p>
       <div class="table-wrap">
         <table class="data-table">
           <thead>
             <tr>
               <th><button type="button" class="th-btn" @click="toggleSort('tree_id')">树木ID(经纬度) {{ sortIndicator('tree_id') }}</button></th>
+              <th><button type="button" class="th-btn" @click="toggleSort('Clone')">无性系 {{ sortIndicator('Clone') }}</button></th>
+              <th><button type="button" class="th-btn" @click="toggleSort('Numb')">重复 {{ sortIndicator('Numb') }}</button></th>
               <th><button type="button" class="th-btn" @click="toggleSort('height_m')">树高(m) {{ sortIndicator('height_m') }}</button></th>
               <th><button type="button" class="th-btn" @click="toggleSort('crown_major_m')">冠幅主轴(m) {{ sortIndicator('crown_major_m') }}</button></th>
               <th><button type="button" class="th-btn" @click="toggleSort('crown_minor_m')">冠幅次轴(m) {{ sortIndicator('crown_minor_m') }}</button></th>
@@ -320,6 +335,8 @@ onActivated(() => {
           <tbody>
             <tr v-for="row in sortedRows" :key="row.tree_id">
               <td>{{ row.tree_id }}</td>
+              <td>{{ row.Clone ?? '—' }}</td>
+              <td>{{ row.Numb ?? '—' }}</td>
               <td>{{ fmt(row.height_m, 2) }}</td>
               <td>{{ fmt(row.crown_major_m, 2) }}</td>
               <td>{{ fmt(row.crown_minor_m, 2) }}</td>

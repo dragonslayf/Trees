@@ -108,3 +108,4 @@ def clear_dom_vis_outputs(marked_dir: Path, seg_dir: Path, dom_stem: str) -> Non
         for p in marked_dir.glob(pat):
             unlink_if_exists(p)
     unlink_if_exists(seg_dir / f"{dom_stem}_whole_centers.json")
+    unlink_if_exists(seg_dir / f"{dom_stem}_clone_trees.json")

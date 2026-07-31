@@ -342,6 +342,10 @@ onActivated(async () => {
 
     <section class="group">
       <h2>经纬度CSV</h2>
+      <p class="hint">
+        需含 Longitude / Latitude；attri 列为无性系编号。树木分割完成后，后端会自动将 CSV
+        点落入识别框并合并为单木无性系。
+      </p>
       <input
         ref="csvInputRef"
         type="file"
@@ -406,6 +410,13 @@ onActivated(async () => {
   font-size: 0.82rem;
   color: #888;
   margin: 0 0 1rem 0;
+}
+
+.hint {
+  color: #aaa;
+  font-size: 0.85rem;
+  margin: 0 0 0.75rem 0;
+  line-height: 1.45;
 }
 
 .upload-hint {

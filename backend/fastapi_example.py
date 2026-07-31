@@ -24,6 +24,7 @@ from fastapi.responses import (
 from api.session_routes import create_session_router
 from api.segment_routes import create_segment_router
 from api.phenotype_routes import create_phenotype_router
+from api.genetic_routes import create_genetic_router
 from api.tiles_routes import create_tiles_router
 from api.upload_routes import create_upload_router
 from core.path_resolver import resolve_data_dir
@@ -169,6 +170,12 @@ app.include_router(
 
 app.include_router(
     create_phenotype_router(
+        resolve_data_dir=partial(resolve_data_dir, default_data_dir=DATA_DIR),
+    )
+)
+
+app.include_router(
+    create_genetic_router(
         resolve_data_dir=partial(resolve_data_dir, default_data_dir=DATA_DIR),
     )
 )

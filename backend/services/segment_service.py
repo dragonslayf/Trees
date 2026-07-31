@@ -19,6 +19,24 @@ from services.merge_service import (
     marked_vis_png_name,
     merge_tile_json_to_whole_json,
 )
+from algorithms.clone_join import try_clone_join_after_segment
+
+
+def _attach_clone_join(done_payload: dict, *, data_dir: Path, dom_filename: str) -> None:
+    """整图合并成功后自动点落框合并无性系；失败不中断分割。"""
+    cj = try_clone_join_after_segment(data_dir=data_dir, dom_filename=dom_filename)
+    if cj.get("ok"):
+        done_payload["clone_join"] = {
+            "matched": cj.get("matched"),
+            "unmatched_csv": cj.get("unmatched_csv"),
+            "total_centers": cj.get("total_centers"),
+            "total_csv_points": cj.get("total_csv_points"),
+            "clone_count": cj.get("clone_count"),
+            "csv_filename": cj.get("csv_filename"),
+            "clone_trees_json": cj.get("clone_trees_json"),
+        }
+    else:
+        done_payload["clone_join_skipped"] = cj.get("reason") or "skipped"
 
 
 def marked_vis_outputs_ready(marked_dir: Path, png_name: str) -> bool:
@@ -194,6 +212,9 @@ def run_segment_stream(
             }
             if whole_json:
                 done_payload["whole_centers_json"] = whole_json
+                _attach_clone_join(
+                    done_payload, data_dir=use_data_dir, dom_filename=use_dom
+                )
             if whole_mark_png:
                 done_payload["whole_mark_png"] = whole_mark_png
             if whole_json_error:
@@ -312,6 +333,9 @@ def regenerate_vis_stream(
             }
             if whole_json:
                 done_payload["whole_centers_json"] = whole_json
+                _attach_clone_join(
+                    done_payload, data_dir=use_data_dir, dom_filename=use_dom
+                )
             if whole_mark_png:
                 done_payload["whole_mark_png"] = whole_mark_png
             if whole_json_error:
